@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 env:
-  PEBBLE_TOOL_VERSION: '5.0.39'
+  PEBBLE_TOOL_VERSION: '5.3.0'
 
 jobs:
   check:
