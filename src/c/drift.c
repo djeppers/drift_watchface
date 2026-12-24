@@ -43,6 +43,7 @@ static int32_t   s_ms_accum = 0;  // ms within current minute, for dot position
 #define PERSIST_KEY_BG_COLOR      1
 #define PERSIST_KEY_SEC_INTERVAL  2
 #define PERSIST_KEY_BAT_THRESHOLD 3
+#define PERSIST_KEY_CHARGE_SMOOTH 4
 
 // 0 = smooth (100 ms), 1 = half-second (500 ms), 2 = ticking (1 s),
 // 3 = auto (smooth while the watch is tilted toward the wearer, ticking otherwise)
@@ -53,10 +54,18 @@ static int32_t   s_ms_accum = 0;  // ms within current minute, for dot position
 #define SEC_MODE_DEFAULT  SEC_MODE_TICKING
 // Auto mode: the accelerometer is sampled at 10 Hz and the face's tilt toward
 // the wearer is checked once per batch. A tilt between LOOK_MIN_DEG and
-// LOOK_MAX_DEG counts as "looking at the watch". Smooth mode is held for
-// AUTO_SMOOTH_MS after the last batch that looked like a glance.
+// LOOK_MAX_DEG counts as "looking at the watch", unless the watch is also
+// turned sideways by more than LOOK_MAX_SIDE_MG, as it is when the arm hangs
+// down. Sideways is checked in both directions, so either wrist works. Smooth
+// mode is held for AUTO_SMOOTH_MS after the last batch that looked like a
+// glance.
 #define LOOK_MIN_DEG       20
 #define LOOK_MAX_DEG       60
+#define LOOK_MAX_SIDE_MG   600    // about 37 degrees to either side
+// A watch that has not moved for this long is not on a wrist being looked at
+// (a charging stand, say), so Auto mode ticks until it moves again.
+#define STILL_BATCHES      60     // 60 batches of 0.5 s = 30 s
+#define STILL_MOVE_MG      50     // change on any axis that counts as moving
 #define ACCEL_BATCH        5      // samples per callback (5 at 10 Hz = 0.5 s)
 #define AUTO_SMOOTH_MS     1500
 static int s_sec_interval;
@@ -67,6 +76,8 @@ static bool      s_accel_subscribed;
 // 0 = 5%, 1 = 10%, 2 = 25%, 3 = off
 static int s_bat_threshold;
 static BatteryChargeState s_battery;
+// Setting: run smooth whenever the watch is on the charger, in any seconds mode.
+static bool s_charge_smooth;
 
 // Hand cache: a copy of the frame buffer with background and hands drawn.
 // In smooth / half-second modes the hands only move once per second, so the
@@ -108,9 +119,13 @@ static void load_bat_threshold(void) {
   s_bat_threshold = ICLAMP(persist_read_int(PERSIST_KEY_BAT_THRESHOLD), 0, 3);
 }
 
-static void battery_handler(BatteryChargeState state) {
-  s_battery = state;
-  layer_mark_dirty(s_canvas);
+static void load_charge_smooth(void) {
+  s_charge_smooth = persist_read_bool(PERSIST_KEY_CHARGE_SMOOTH);  // default: off
+}
+
+// is_plugged rather than is_charging, so it stays smooth once fully charged.
+static bool charger_smooth_active(void) {
+  return s_charge_smooth && s_battery.is_plugged;
 }
 
 static void timer_callback(void *data);
@@ -120,6 +135,7 @@ static void accel_handler(AccelData *data, uint32_t num_samples);
 // Redraw period in ms for the current mode; 0 means "once per second,
 // aligned to the clock via the tick timer service".
 static uint32_t current_period_ms(void) {
+  if (charger_smooth_active()) return 100;
   switch (s_sec_interval) {
     case SEC_MODE_SMOOTH: return 100;
     case SEC_MODE_HALF:   return 500;
@@ -147,7 +163,8 @@ static void apply_sec_interval(void) {
     s_timer = app_timer_register(ms, timer_callback, NULL);
   }
 
-  bool want_accel = (s_sec_interval == SEC_MODE_AUTO);
+  // On the charger the dot is smooth anyway, so Auto needs no tilt checks.
+  bool want_accel = (s_sec_interval == SEC_MODE_AUTO) && !charger_smooth_active();
   if (want_accel && !s_accel_subscribed) {
     accel_data_service_subscribe(ACCEL_BATCH, accel_handler);
     accel_service_set_sampling_rate(ACCEL_SAMPLING_10HZ);
@@ -161,6 +178,13 @@ static void apply_sec_interval(void) {
     s_auto_off_timer = NULL;
     s_auto_smooth = false;
   }
+}
+
+static void battery_handler(BatteryChargeState state) {
+  bool was_active = charger_smooth_active();
+  s_battery = state;
+  if (charger_smooth_active() != was_active) apply_sec_interval();
+  layer_mark_dirty(s_canvas);
 }
 
 static void auto_off_callback(void *data) {
@@ -183,22 +207,45 @@ static void auto_start_smooth(void) {
   }
 }
 
+static int32_t iabs(int32_t v) { return v < 0 ? -v : v; }
+
+// True once the watch has stayed in the same position for STILL_BATCHES.
+static bool is_lying_still(int32_t x, int32_t y, int32_t z) {
+  static int32_t s_ref_x, s_ref_y, s_ref_z;
+  static int     s_still_batches;
+  if (iabs(x - s_ref_x) > STILL_MOVE_MG || iabs(y - s_ref_y) > STILL_MOVE_MG ||
+      iabs(z - s_ref_z) > STILL_MOVE_MG) {
+    s_ref_x = x;
+    s_ref_y = y;
+    s_ref_z = z;
+    s_still_batches = 0;
+  } else if (s_still_batches < STILL_BATCHES) {
+    s_still_batches++;
+  }
+  return s_still_batches >= STILL_BATCHES;
+}
+
 // Averages a batch of samples and checks whether the face is tilted toward
 // the wearer. Axes are in milli-g: flat face-up reads z = -1000, and lifting
 // the 12 o'clock edge toward you drives y negative. The tilt angle is
 // atan2(-y, -z): 0 deg flat, 90 deg upright, > 90 deg past vertical/face down.
+// With the arm hanging down, gravity is almost all on x (its sign depends on
+// the wrist) and that angle is just noise, hence the separate check on x.
 static void accel_handler(AccelData *data, uint32_t num_samples) {
-  int32_t sy = 0, sz = 0;
-  uint32_t n = 0;
+  int32_t sx = 0, sy = 0, sz = 0;
+  int32_t n = 0;
   for (uint32_t i = 0; i < num_samples; i++) {
     if (data[i].did_vibrate) continue;  // motor shake corrupts readings
+    sx += data[i].x;
     sy += data[i].y;
     sz += data[i].z;
     n++;
   }
   if (n == 0) return;
-  int32_t y = sy / (int32_t)n;
-  int32_t z = sz / (int32_t)n;
+  int32_t x = sx / n, y = sy / n, z = sz / n;
+
+  if (is_lying_still(x, y, z)) return;
+  if (iabs(x) > LOOK_MAX_SIDE_MG) return;
 
   int32_t angle = atan2_lookup((int16_t)(-y), (int16_t)(-z));
   int32_t lo = TRIG_MAX_ANGLE * LOOK_MIN_DEG / 360;
@@ -240,6 +287,13 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
     s_bat_threshold = ICLAMP((int)tb->value->int32, 0, 3);
     persist_write_int(PERSIST_KEY_BAT_THRESHOLD, s_bat_threshold);
     layer_mark_dirty(s_canvas);
+  }
+
+  Tuple *tc = dict_find(iter, MESSAGE_KEY_CHARGE_SMOOTH);
+  if (tc) {
+    s_charge_smooth = tc->value->int32 != 0;
+    persist_write_bool(PERSIST_KEY_CHARGE_SMOOTH, s_charge_smooth);
+    apply_sec_interval();
   }
 }
 
@@ -446,7 +500,7 @@ static void draw_hand(Canvas *cv, int32_t angle, int from_r, int to_r, int hw, i
   }
 }
 
-static void draw_dot(Canvas *cv, GPoint center, int radius) {
+static void draw_dot(Canvas *cv, GPoint center, int radius, GColor color) {
   const int dot_fade = radius >= 8 ? 2 : 1;
   const int inner_r  = radius - dot_fade;
   const int inner_r2 = inner_r * inner_r;
@@ -467,10 +521,39 @@ static void draw_dot(Canvas *cv, GPoint center, int radius) {
       if (threshold <= 0) continue;
       if (threshold < 16 && s_bayer[py & 3][px & 3] >= threshold) continue;
 
-      cv_put(cv, px, py, grain_at(px, py) ? GColorLightGray : GColorRed);
+      cv_put(cv, px, py, grain_at(px, py) ? GColorLightGray : color);
     }
   }
 }
+
+#ifndef PBL_COLOR
+// Battery dot on the charger for black-and-white screens. Same size as the
+// plain dot, with a dithered edge:
+//   charging: small dot inside a thin ring (mostly outline)
+//   full:     solid dot with a white centre (mostly filled)
+static void draw_charge_dot(Canvas *cv, GPoint center, bool full) {
+  const int r = BAT_DOT_R;
+  const int core_r2  = (r - 2) * (r - 2) + (full ? 0 : 1);
+  const int inner_r2 = (r - 1) * (r - 1) + 1;
+  const int solid_r2 = full ? r * r - 1 : inner_r2;
+  const int edge_threshold = full ? 10 : 12;  // of 16
+
+  for (int gy = -r; gy <= r; gy++) {
+    int y = center.y + gy;
+    cv_row(cv, y);
+    for (int gx = -r; gx <= r; gx++) {
+      int x  = center.x + gx;
+      int d2 = gx * gx + gy * gy;
+      if (d2 > r * r + 1) continue;
+      bool black;
+      if (d2 <= core_r2)       black = !full;
+      else if (d2 <= solid_r2) black = full;
+      else                     black = s_bayer[y & 3][x & 3] < edge_threshold;
+      cv_put(cv, x, y, black ? GColorBlack : GColorWhite);
+    }
+  }
+}
+#endif
 
 // Draws hands and dots. The background is already filled by the window's
 // root layer (window_set_background_color), so it is not filled again here.
@@ -513,21 +596,32 @@ static void canvas_update_proc(Layer *layer, GContext *ctx) {
   }
 
   int32_t sec_angle = (int32_t)((int64_t)TRIG_MAX_ANGLE * s_ms_accum / 60000);
-  draw_dot(&cv, point_at(sec_angle, SEC_ORBIT), SEC_DOT_R);
+  draw_dot(&cv, point_at(sec_angle, SEC_ORBIT), SEC_DOT_R, GColorRed);
 
+  GPoint bat_pos   = GPoint(CX, CY + BAT_DOT_DIST);
+  GColor bat_color = GColorRed;
 #ifdef DEMO_BATTERY
   bool show_bat = true;
 #else
   static const int bat_pct[] = { 5, 10, 25 };
   bool show_bat = s_bat_threshold < 3 &&
-                  !s_battery.is_charging &&
+                  !s_battery.is_plugged &&
                   (int)s_battery.charge_percent <=
                       bat_pct[ICLAMP(s_bat_threshold, 0, 2)];
+  // On the charger the dot is always shown, unless Battery Alert is off.
+  if (s_battery.is_plugged && s_bat_threshold < 3) {
+    bool full = s_battery.charge_percent >= 100;
+#ifdef PBL_COLOR
+    // GColorChromeYellow looks orange on the watch; GColorOrange is too close
+    // to the red low-battery dot.
+    show_bat  = true;
+    bat_color = full ? GColorIslamicGreen : GColorChromeYellow;
+#else
+    draw_charge_dot(&cv, bat_pos, full);
 #endif
-  if (show_bat) {
-    GPoint bat_pos = GPoint(CX, CY + BAT_DOT_DIST);
-    draw_dot(&cv, bat_pos, BAT_DOT_R);
   }
+#endif
+  if (show_bat) draw_dot(&cv, bat_pos, BAT_DOT_R, bat_color);
 
   cv_end(&cv);
 }
@@ -616,6 +710,7 @@ static void prv_init(void) {
   s_ms_accum = seed->tm_sec * 1000;
 
   load_bat_threshold();
+  load_charge_smooth();
   battery_state_service_subscribe(battery_handler);
   s_battery = battery_state_service_peek();
 

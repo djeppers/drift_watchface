@@ -1,12 +1,14 @@
 var STORAGE_BG  = 'bg_color';
 var STORAGE_SEC = 'sec_interval';
 var STORAGE_BAT = 'bat_threshold';
+var STORAGE_CHG = 'charge_smooth';
 
 Pebble.addEventListener('showConfiguration', function () {
   var curBg  = localStorage.getItem(STORAGE_BG)  || '0';
   var curSec = localStorage.getItem(STORAGE_SEC) || '2';
   // Defaults match the watch: Ticking, Below 5%.
   var curBat = localStorage.getItem(STORAGE_BAT) || '0';
+  var curChg = localStorage.getItem(STORAGE_CHG) || '0';
 
   var watchInfo = Pebble.getActiveWatchInfo();
   var isColor = ['basalt', 'chalk', 'emery', 'gabbro'].indexOf(watchInfo.platform) !== -1;
@@ -32,6 +34,11 @@ Pebble.addEventListener('showConfiguration', function () {
     { value: '1', label: 'Below 10%' },
     { value: '2', label: 'Below 25%' },
     { value: '3', label: 'Off'        }
+  ];
+
+  var chgOptions = [
+    { value: '0', label: 'Off' },
+    { value: '1', label: 'On'  }
   ];
 
   function buildSelect(id, options, current) {
@@ -61,6 +68,8 @@ Pebble.addEventListener('showConfiguration', function () {
     buildSelect('bg', bgOptions, curBg),
     '<label>Seconds Hand</label>',
     buildSelect('sec', secOptions, curSec),
+    '<label>Smooth While Charging</label>',
+    buildSelect('chg', chgOptions, curChg),
     '<label>Battery Alert</label>',
     buildSelect('bat', batOptions, curBat),
     '<button onclick="save()">Save</button>',
@@ -69,10 +78,12 @@ Pebble.addEventListener('showConfiguration', function () {
     '  var bg  = document.getElementById("bg").value;',
     '  var sec = document.getElementById("sec").value;',
     '  var bat = document.getElementById("bat").value;',
+    '  var chg = document.getElementById("chg").value;',
     '  location.href = "pebblejs://close#" + encodeURIComponent(JSON.stringify({',
     '    BG_COLOR:      parseInt(bg,  10),',
     '    SEC_INTERVAL:  parseInt(sec, 10),',
-    '    BAT_THRESHOLD: parseInt(bat, 10)',
+    '    BAT_THRESHOLD: parseInt(bat, 10),',
+    '    CHARGE_SMOOTH: parseInt(chg, 10)',
     '  }));',
     '}',
     '</script>',
@@ -102,12 +113,14 @@ Pebble.addEventListener('webviewclosed', function (e) {
   var msg = {
     BG_COLOR:      num(config.BG_COLOR,      0),
     SEC_INTERVAL:  num(config.SEC_INTERVAL,  2),
-    BAT_THRESHOLD: num(config.BAT_THRESHOLD, 0)
+    BAT_THRESHOLD: num(config.BAT_THRESHOLD, 0),
+    CHARGE_SMOOTH: num(config.CHARGE_SMOOTH, 0)
   };
 
   localStorage.setItem(STORAGE_BG,  String(msg.BG_COLOR));
   localStorage.setItem(STORAGE_SEC, String(msg.SEC_INTERVAL));
   localStorage.setItem(STORAGE_BAT, String(msg.BAT_THRESHOLD));
+  localStorage.setItem(STORAGE_CHG, String(msg.CHARGE_SMOOTH));
 
   Pebble.sendAppMessage(
     msg,
